@@ -1,1 +1,266 @@
-workflows
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read          # lets the change detection list the files of a pull request
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ------------------------------------------------------------------
+  # 1. Which services are affected by this change?
+  #    A change in one service only checks that service. A change in shared/, docker/,
+  #    the compose file or the gateway checks all four.
+  # ------------------------------------------------------------------
+  changes:
+    name: Detect changed services
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      services: ${{ steps.matrix.outputs.services }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            developer-service:
+              - 'services/developer-service/**'
+            team-service:
+              - 'services/team-service/**'
+            game-service:
+              - 'services/game-service/**'
+            sales-service:
+              - 'services/sales-service/**'
+            everything:
+              - 'shared/**'
+              - 'docker/**'
+              - 'gateway/**'
+              - 'docker-compose.yml'
+              - '.dockerignore'
+              - '.github/workflows/ci.yml'
+              - 'scripts/**'
+
+      - name: Build the service list
+        id: matrix
+        env:
+          CHANGES: ${{ steps.filter.outputs.changes }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          ALL='["developer-service","team-service","game-service","sales-service"]'
+          if [ "$EVENT" = "workflow_dispatch" ] || echo "$CHANGES" | jq -e 'index("everything") != null' > /dev/null; then
+            SERVICES="$ALL"
+          else
+            SERVICES=$(echo "$CHANGES" | jq -c 'map(select(. != "everything"))')
+          fi
+          echo "Services to check: $SERVICES"
+          echo "services=$SERVICES" >> "$GITHUB_OUTPUT"
+
+  # ------------------------------------------------------------------
+  # 2. The shared package (studio/core)
+  # ------------------------------------------------------------------
+  shared:
+    name: Shared package
+    needs: changes
+    if: needs.changes.outputs.services != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+        working-directory: shared
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.3"
+          coverage: none
+          tools: composer:v2
+
+      - name: Validate composer.json
+        run: composer validate --no-check-publish
+
+      - name: PHP syntax check
+        run: |
+          find . -path ./vendor -prune -o -name '*.php' -print0 \
+            | xargs -0 -n1 -P4 php -l \
+            | { grep -v '^No syntax errors detected' || true; }
+
+  # ------------------------------------------------------------------
+  # 3. Quality checks, one job per changed service
+  # ------------------------------------------------------------------
+  quality:
+    name: Quality (${{ matrix.service }})
+    needs: changes
+    if: needs.changes.outputs.services != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        service: ${{ fromJSON(needs.changes.outputs.services) }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: services/${{ matrix.service }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.3"
+          extensions: pdo_mysql, pdo_sqlite
+          coverage: none
+          tools: composer:v2
+
+      - name: composer.lock must be committed
+        run: test -f composer.lock || { echo "::error::composer.lock is missing. Run composer install and commit it."; exit 1; }
+
+      - name: Validate composer.json and composer.lock
+        run: composer validate --no-check-publish
+
+      - name: Composer cache directory
+        id: composer-cache
+        run: echo "dir=$(composer config cache-files-dir)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v4
+        with:
+          path: ${{ steps.composer-cache.outputs.dir }}
+          key: composer-${{ matrix.service }}-${{ hashFiles(format('services/{0}/composer.lock', matrix.service)) }}
+          restore-keys: composer-${{ matrix.service }}-
+
+      - name: Install dependencies
+        run: composer install --prefer-dist --no-progress --no-interaction
+
+      - name: Security audit of dependencies
+        run: composer audit --abandoned=report
+
+      - name: PHP syntax check
+        run: |
+          find . -path ./vendor -prune -o -name '*.php' -print0 \
+            | xargs -0 -n1 -P4 php -l \
+            | { grep -v '^No syntax errors detected' || true; }
+
+      - name: Every class can be autoloaded
+        run: composer dump-autoload --optimize --strict-psr
+
+  # ------------------------------------------------------------------
+  # 4. Build the production image of every changed service (nothing is pushed)
+  # ------------------------------------------------------------------
+  docker-build:
+    name: Image (${{ matrix.service }})
+    needs: [changes, quality]
+    if: needs.changes.outputs.services != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        service: ${{ fromJSON(needs.changes.outputs.services) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build the production image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/php/Dockerfile
+          target: prod
+          build-args: SERVICE=${{ matrix.service }}
+          push: false
+          load: true
+          tags: game-studio/${{ matrix.service }}:${{ github.sha }}
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+
+      - name: The image starts and autoloads the shared package
+        env:
+          IMAGE: game-studio/${{ matrix.service }}:${{ github.sha }}
+        run: |
+          docker run --rm --entrypoint php "$IMAGE" -r '
+            require "vendor/autoload.php";
+            $ok = class_exists(Studio\Core\Http\JsonResponder::class)
+               && class_exists(App\Http\HealthController::class)
+               && extension_loaded("pdo_mysql") && extension_loaded("pdo_sqlite");
+            echo $ok ? "image ok\n" : "image broken\n";
+            exit($ok ? 0 : 1);'
+
+  # ------------------------------------------------------------------
+  # 5. Start the whole stack and check that it comes up
+  #    This is a smoke check of the wiring, not a test suite.
+  # ------------------------------------------------------------------
+  compose-smoke:
+    name: Stack smoke check
+    needs: [changes, quality]
+    if: needs.changes.outputs.services != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create .env from the example
+        run: cp .env.example .env
+
+      - name: Compose file is valid
+        run: docker compose config -q
+
+      - name: Build the images
+        run: docker compose build
+
+      - name: Install PHP dependencies in every service
+        run: |
+          for s in developer-service team-service game-service sales-service; do
+            docker compose run --rm --no-deps -T "$s" composer install --no-interaction --no-progress
+          done
+
+      - name: Start the stack
+        run: docker compose up -d --wait --wait-timeout 180
+
+      - name: Run the database migrations
+        run: |
+          docker compose exec -T developer-service vendor/bin/phinx migrate -c phinx.php
+          docker compose exec -T team-service      vendor/bin/phinx migrate -c phinx.php
+          docker compose exec -T game-service      vendor/bin/phinx migrate -c phinx.php
+          docker compose exec -T sales-service chown -R www-data:www-data storage
+          docker compose exec -T -u www-data sales-service vendor/bin/phinx migrate -c phinx.php
+
+      - name: Gateway configuration is valid
+        run: docker compose exec -T gateway nginx -t
+
+      - name: Health and list endpoints answer
+        run: ./scripts/smoke.sh
+
+      - name: Show logs when something failed
+        if: failure()
+        run: docker compose logs --no-color --tail 100
+
+      - name: Stop the stack
+        if: always()
+        run: docker compose down -v
+
+  # ------------------------------------------------------------------
+  # 6. One result for branch protection. Require only this job.
+  # ------------------------------------------------------------------
+  ci-result:
+    name: CI result
+    if: always()
+    needs: [changes, shared, quality, docker-build, compose-smoke]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail when any job failed or was cancelled
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: |
+          echo "One or more jobs failed."
+          exit 1
