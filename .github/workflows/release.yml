@@ -22,7 +22,7 @@ jobs:
       matrix:
         service: [developer-service, team-service, game-service, sales-service]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Lowercase the owner name (registry names must be lowercase)
         run: echo "OWNER=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_ENV"
