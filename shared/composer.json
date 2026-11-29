@@ -6,7 +6,7 @@
         "slim/slim": "^4.14",
         "monolog/monolog": "^3.7",
         "firebase/php-jwt": "^7.0.0",
-        "predis/predis": "^2.2",
+        "predis/predis": "^2.2 || ^3.0",
         "ramsey/uuid": "^4.7",
         "guzzlehttp/guzzle": "^7.9"
     },
